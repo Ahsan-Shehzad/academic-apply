@@ -11,6 +11,38 @@ const normalized = (value) =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 function sameVacancy(candidate, job) {
+  if (job?.multiPosting) {
+    if (
+      candidate.institution &&
+      !/unknown|not (?:identified|stated)/i.test(candidate.institution) &&
+      job.institution &&
+      !/unknown|not (?:identified|stated)/i.test(job.institution)
+    ) {
+      const organization = normalized(candidate.institution)
+        .split(" ")
+        .filter(
+          (w) =>
+            w.length >= 3 &&
+            ![
+              "the",
+              "and",
+              "for",
+              "university",
+              "institute",
+              "school",
+              "department",
+              "college",
+            ].includes(w),
+        );
+      const evidence = normalized(job.institution + " " + job.description);
+      if (
+        organization.length &&
+        !organization.some((w) => (" " + evidence + " ").includes(" " + w + " "))
+      )
+        return false;
+    }
+    return true;
+  }
   const words = normalized(candidate.title)
     .split(" ")
     .filter(
@@ -66,11 +98,13 @@ function sameVacancy(candidate, job) {
 }
 function listingDetails(job, candidate = {}) {
   const copy = { ...job };
-  // Search-result hints are used only when corroborated by the actual page text.
+  // Search-result hints are used only when corroborated by the actual page text or official domain.
   if (
     (!copy.institution || /not identified|unknown/i.test(copy.institution)) &&
     candidate.institution &&
-    normalized(copy.description).includes(normalized(candidate.institution))
+    !/not identified|unknown/i.test(candidate.institution) &&
+    (normalized(copy.description).includes(normalized(candidate.institution)) ||
+      copy.official)
   )
     copy.institution = candidate.institution;
   const plan = planFromJob(copy);

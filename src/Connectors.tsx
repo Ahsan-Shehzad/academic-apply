@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Button,
   TextField,
@@ -125,6 +125,18 @@ export default function Connectors({
 }) {
   const [boardSource, setBoardSource] = useState<RecordData | null>(null),
     [boards, setBoards] = useState("");
+  const [portalGates, setPortalGates] = useState<Record<string, RecordData>>({});
+  const refreshPortalGates = () => {
+    window.academic
+      .call("connector.portalGates", {})
+      .then((r) => {
+        if (r.ok && r.result) setPortalGates(r.result);
+      })
+      .catch(() => {});
+  };
+  useEffect(() => {
+    refreshPortalGates();
+  }, [data.tasks?.length]);
   const [query, setQuery] = useState(""),
     [region, setRegion] = useState("all"),
     [category, setCategory] = useState("all"),
@@ -572,6 +584,45 @@ export default function Connectors({
           </Button>
         </div>
       </div>
+      {Object.keys(portalGates).length > 0 && (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          <b>
+            Paused portals ({Object.keys(portalGates).join(", ")}):
+          </b>{" "}
+          These portals redirected to a sign-in or Cloudflare verification gate
+          and are automatically skipped on new searches so Chrome stops opening
+          login/challenge pages repeatedly. Sign in or verify manually once in
+          Chrome, then reset skips.
+          <div className="tag-row" style={{ marginTop: 8 }}>
+            <Button
+              size="small"
+              variant="outlined"
+              onClick={async () => {
+                await call("connector.openPortals", {
+                  portals: Object.keys(portalGates),
+                });
+                refreshPortalGates();
+              }}
+            >
+              Open in Chrome to sign in / verify
+            </Button>
+            <Button
+              size="small"
+              variant="outlined"
+              onClick={async () => {
+                await call(
+                  "connector.clearGates",
+                  {},
+                  "Cleared skipped portal gates.",
+                );
+                refreshPortalGates();
+              }}
+            >
+              Reset skipped portals
+            </Button>
+          </div>
+        </Alert>
+      )}
       <Alert severity="info">
         Source adapters are grouped by role and access status. Use{" "}
         <b>Attention needed</b> or <b>Sign-in / Chrome</b> filters to quickly

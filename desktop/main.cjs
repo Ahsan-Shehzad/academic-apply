@@ -74,6 +74,7 @@ let window = null,
   tasks,
   connectors,
   portalMcp,
+  linkedinSafety,
   publicRenderer,
   browserWorkspace,
   applicationBrowser,
@@ -181,7 +182,7 @@ function assertPath(file) {
     );
   return file;
 }
-function startSearch(searchId, ai, countries) {
+function startSearch(searchId, ai, countries, runOpts = {}) {
   let search = store.get("searches", searchId);
   if (!search) throw new Error("Search profile not found");
   if (countries)
@@ -210,11 +211,12 @@ function startSearch(searchId, ai, countries) {
       let result;
       try {
         result = await runSearch(
-          { store, discovery, connectors },
+          { store, discovery, connectors, portalMcp },
           search,
           update,
           signal,
           ai,
+          runOpts,
         );
       } finally {
         // A failed scheduled run must not enqueue itself again every minute.
@@ -235,7 +237,7 @@ function startSearch(searchId, ai, countries) {
 async function runDue() {
   for (const search of dueSearches(store)) {
     try {
-      startSearch(search.id);
+      startSearch(search.id, undefined, undefined, { scheduled: true });
     } catch {}
   }
   await tasks.idle();
@@ -557,7 +559,7 @@ const handlers = {
       search.strategy === "ai" ? "ai-search-once" : "search-once",
       search.name,
       (update, signal) =>
-        runSearch({ store, discovery, connectors }, search, update, signal),
+        runSearch({ store, discovery, connectors, portalMcp }, search, update, signal),
       { search },
     );
   },
@@ -1215,6 +1217,20 @@ const handlers = {
           : undefined,
       ),
     ),
+  "linkedin.status": () => linkedinSafety.status(),
+  "linkedin.resetSafety": () => {
+    portalMcp.gateStore?.clearGates(["linkedin", "linkedin_posts"]);
+    return linkedinSafety.reset();
+  },
+  "connector.portalGates": () => portalMcp.gateStore?.listGates() || {},
+  "connector.clearGates": (args = {}) => {
+    const portals =
+      Array.isArray(args.portals) && args.portals.length
+        ? z.array(z.string().max(80)).max(20).parse(args.portals)
+        : null;
+    portalMcp.gateStore?.clearGates(portals);
+    return portalMcp.gateStore?.listGates() || {};
+  },
   "connector.run": (args) =>
     tasks.start(
       "connector-search",
@@ -1430,7 +1446,27 @@ if (!app.requestSingleInstanceLock()) {
       store = await Store.open(app.getPath("userData"));
       providers = new Providers(store, emit);
       browser = new Browser(store, providers, emit);
-      portalMcp = new PortalMcpServer({ browser });
+      linkedinSafety = new (require("./linkedin-safety.cjs").LinkedInSafetyGuard)(store);
+      portalMcp = new PortalMcpServer({
+        browser,
+        safetyGuard: linkedinSafety,
+        aiCardExtractor: (snapshot, opts) =>
+          store.settings().cloudConsent
+            ? require("./ai-extractor.cjs").extractPortalCardsWithAi(
+                providers,
+                snapshot,
+                opts,
+              )
+            : [],
+        aiPostExtractor: (posts, opts) =>
+          store.settings().cloudConsent
+            ? require("./ai-extractor.cjs").extractLinkedInPostsWithAi(
+                providers,
+                posts,
+                opts,
+              )
+            : [],
+      });
       publicRenderer = new PublicPageBrowser({ browser });
       connectors = new Connectors(store, {
         portalMcp,

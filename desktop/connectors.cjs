@@ -692,7 +692,7 @@ class Connectors {
         failed,
         skipped,
 
-        message: `${jobIds.length} listings imported · ${failed} pages unavailable.`,
+        message: `${jobIds.length} listings imported${skipped ? ` · ${skipped} skipped by filters` : ""} · ${failed} pages unavailable.`,
       };
     } finally {
       await client.close();

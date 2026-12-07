@@ -616,3 +616,445 @@ test("Connectors.enableMany enables and disables multiple installed connectors a
     f.cleanup();
   }
 });
+
+test("PortalMcpServer waits for LinkedIn job selectors, scrolls incrementally, and paginates via start offset", async () => {
+  const visitedUrls = [];
+  let waitSelectorCalls = 0;
+  let scrollCalls = 0;
+  let detailWaits = 0;
+  let currentUrl = "";
+
+  const mockPage = {
+    url: () => currentUrl,
+    title: async () => "Computer Science Jobs in United Arab Emirates | LinkedIn",
+    goto: async (u) => {
+      currentUrl = u;
+      visitedUrls.push(u);
+    },
+    waitForSelector: async () => {
+      waitSelectorCalls++;
+    },
+    waitForFunction: async (_fn, arg) => {
+      if (String(arg).includes("jobs-description__content")) detailWaits++;
+    },
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes("querySelectorAll(sel).length")) {
+        return scrollCalls === 0 ? 1 : 2;
+      }
+      if (src.includes("scroller.scrollTop")) {
+        scrollCalls++;
+        return true;
+      }
+      if (fn.length === 0) return "Lecturer in Computer Science United Arab Emirates";
+      const pageNum = currentUrl.includes("start=25") ? 2 : 1;
+      return [
+        {
+          url: `https://www.linkedin.com/jobs/view/${1000000 + pageNum}/`,
+          title: `Assistant Professor ${pageNum}`,
+          institution: "Example University",
+          location: "Abu Dhabi, United Arab Emirates",
+          snippet: "Teach and research computer science in UAE. ".repeat(6),
+        },
+      ];
+    },
+    content: async () =>
+      "<html><h1>Assistant Professor</h1><main>Teach and research computer science in Abu Dhabi, United Arab Emirates. PhD required. " +
+      "Full description text. ".repeat(12) +
+      "</main></html>",
+    close: async () => {},
+  };
+
+  const portalMcp = new PortalMcpServer({
+    validateUrl: async () => {},
+    browser: {
+      launch: async () => ({
+        newPage: async () => mockPage,
+      }),
+    },
+  });
+  const res = await portalMcp.scrapePortal(
+    "linkedin",
+    "computer science",
+    "United Arab Emirates",
+    2,
+  );
+  assert.ok(waitSelectorCalls >= 2);
+  assert.ok(scrollCalls >= 1);
+  assert.ok(detailWaits >= 1);
+  assert.ok(visitedUrls.some((u) => u.includes("start=25")));
+  assert.equal(res.jobs.length, 2);
+});
+
+test("PortalMcpServer uses AI fallback card extractor when DOM selectors yield 0 cards on a loaded page", async () => {
+  const { extractPortalCardsWithAi } = require("../desktop/ai-extractor.cjs");
+  let aiCalls = 0;
+  const mockProviders = {
+    run: async (_prompt, options) => {
+      aiCalls++;
+      assert.equal(options.webSearch, false);
+      assert.equal(options.effort, "low");
+      assert.equal(options.skipSkills, true);
+      return JSON.stringify({
+        cards: [
+          {
+            url: "https://www.seek.com.au/job/999001",
+            title: "Lecturer in Computer Science",
+            institution: "University of Melbourne",
+            location: "Melbourne, Australia",
+            snippet: "Teach and research computer science. ".repeat(5),
+          },
+          {
+            url: "https://invented.example.com/fake",
+            title: "Invented Job",
+            institution: "Fake",
+            location: "Australia",
+            snippet: "Should be filtered out because URL was not on page.",
+          },
+        ],
+      });
+    },
+  };
+  const mockPage = {
+    url: () => "https://www.seek.com.au/computer-science-jobs",
+    title: async () => "Computer Science Jobs - SEEK",
+    goto: async () => {},
+    waitForTimeout: async () => {},
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes("gated")) {
+        return { cards: 0, textLen: 800, gated: false };
+      }
+      if (src.includes("location.href") && src.includes("links")) {
+        return {
+          url: "https://www.seek.com.au/computer-science-jobs",
+          text: "Lecturer in Computer Science at University of Melbourne. ".repeat(
+            15,
+          ),
+          links: [
+            {
+              url: "https://www.seek.com.au/job/999001",
+              text: "Lecturer in Computer Science",
+            },
+          ],
+        };
+      }
+      if (src.includes("querySelectorAll(sel).length")) return 0;
+      if (src.includes("scroller.scrollTop")) return false;
+      if (src.includes('rel="next"')) return "";
+      if (fn.length === 0) {
+        return "Lecturer in Computer Science University of Melbourne. ".repeat(
+          15,
+        );
+      }
+      return [];
+    },
+    content: async () =>
+      "<html><h1>Lecturer in Computer Science</h1><main>" +
+      "Teach and research computer science at University of Melbourne in Australia. ".repeat(
+        10,
+      ) +
+      "</main></html>",
+    close: async () => {},
+  };
+  const portalMcp = new PortalMcpServer({
+    validateUrl: async () => {},
+    aiCardExtractor: (snapshot, opts) =>
+      extractPortalCardsWithAi(mockProviders, snapshot, opts),
+    browser: {
+      launch: async () => ({
+        newPage: async () => mockPage,
+      }),
+    },
+  });
+  const res = await portalMcp.scrapePortal(
+    "seek",
+    "computer science",
+    "Australia",
+    5,
+  );
+  assert.equal(aiCalls, 1);
+  assert.equal(res.jobs.length, 1);
+  assert.equal(res.jobs[0].url, "https://www.seek.com.au/job/999001");
+});
+
+test("buildLinkedInQueries builds role-aware queries for Jobs and Hiring Posts without duplicates", () => {
+  const { buildLinkedInQueries, portalSearchTarget } = require("../desktop/portal-mcp.cjs");
+  const jobQueries = buildLinkedInQueries(
+    "speech AI, spoken language",
+    "Postdoc, Assistant Professor",
+    "Singapore",
+    "jobs",
+  );
+  assert.ok(jobQueries.includes("Postdoc speech AI"));
+  assert.ok(jobQueries.includes("Assistant Professor speech AI"));
+
+  const postQueries = buildLinkedInQueries(
+    "speech AI",
+    ["Lecturer", "Postdoc"],
+    "Singapore",
+    "posts",
+  );
+  assert.ok(postQueries.some((q) => /hiring Lecturer speech AI/i.test(q)));
+  assert.ok(postQueries.some((q) => /hiring Postdoc speech AI/i.test(q)));
+
+  const jobsTarget = portalSearchTarget("linkedin", "speech AI", "Singapore");
+  assert.ok(jobsTarget.url.includes("/jobs/search/"));
+  assert.ok(jobsTarget.url.includes("f_TPR=r2592000"));
+
+  const postsTarget = portalSearchTarget(
+    "linkedin_posts",
+    "hiring postdoc speech AI",
+    "Singapore",
+  );
+  assert.ok(postsTarget.url.includes("/search/results/content/"));
+  assert.ok(postsTarget.url.includes("date_posted"));
+});
+
+test("PortalMcpServer extracts LinkedIn split-pane card details and external apply link without extra goto", async () => {
+  const { PortalMcpServer } = require("../desktop/portal-mcp.cjs");
+  const gotoUrls = [];
+  const paneDesc =
+    "Department of Computer Science invites applications for Assistant Professor in Speech AI. " +
+    "Minimum requirements include a PhD and strong publication record. Apply via our university portal. ".repeat(
+      4,
+    );
+  const mockPage = {
+    url: () => "https://www.linkedin.com/jobs/search/?keywords=speech%20AI&f_TPR=r2592000",
+    title: async () => "Speech AI Jobs | LinkedIn",
+    goto: async (u) => {
+      gotoUrls.push(u);
+    },
+    waitForSelector: async () => {},
+    waitForFunction: async () => {},
+    waitForTimeout: async () => {},
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes("querySelectorAll(sel).length")) return 1;
+      if (src.includes("scroller.scrollTop")) return true;
+      if (src.includes("cardEl.click")) return { clicked: true, prevText: "" };
+      if (src.includes("jobs-apply-button--top-card")) {
+        return {
+          jobId: "4123456789",
+          description: paneDesc,
+          institution: "National University of Singapore",
+          location: "Singapore",
+          applicationUrl: "https://careers.nus.edu.sg/job/speech-ai-ap",
+        };
+      }
+      if (src.includes("job-card-component-ref-")) {
+        return [
+          {
+            url: "https://www.linkedin.com/jobs/view/4123456789/",
+            title: "Assistant Professor in Speech AI",
+            institution: "NUS",
+            location: "Singapore",
+            snippet: "Faculty opening",
+          },
+        ];
+      }
+      if (fn.length === 0) return "Speech AI Jobs Assistant Professor";
+      return [];
+    },
+    content: async () => "<html></html>",
+    close: async () => {},
+  };
+  const portalMcp = new PortalMcpServer({
+    validateUrl: async () => {},
+    browser: {
+      launch: async () => ({
+        newPage: async () => mockPage,
+      }),
+    },
+  });
+  const res = await portalMcp.scrapePortal("linkedin", "speech AI", "Singapore", 5, undefined, {
+    roles: "Assistant Professor",
+  });
+  assert.equal(res.jobs.length, 1);
+  assert.equal(res.jobs[0].browserVerified, true);
+  assert.equal(res.jobs[0].institution, "National University of Singapore");
+  assert.equal(res.jobs[0].applicationUrl, "https://careers.nus.edu.sg/job/speech-ai-ap");
+  assert.equal(res.jobs[0].official, true);
+  assert.ok(gotoUrls.every((u) => u.includes("/jobs/search/")));
+  assert.ok(!gotoUrls.some((u) => u.includes("/jobs/view/")));
+});
+
+test("PortalMcpServer scrapeLinkedInPosts extracts hiring posts with AI, filters chatter, unwraps lnkd.in, and handles authwall", async () => {
+  const { PortalMcpServer } = require("../desktop/portal-mcp.cjs");
+  const { extractLinkedInPostsWithAi } = require("../desktop/ai-extractor.cjs");
+
+  // 1. Authwall check
+  const gatedPage = {
+    url: () => "https://www.linkedin.com/search/results/content/",
+    title: async () => "Sign In | LinkedIn",
+    goto: async () => {},
+    waitForSelector: async () => {},
+    waitForTimeout: async () => {},
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes("querySelectorAll(sel).length")) return 0;
+      if (src.includes("authwallPresent")) {
+        return { authwallPresent: true, posts: [] };
+      }
+      return "Sign in to view LinkedIn";
+    },
+    close: async () => {},
+  };
+  const gatedMcp = new PortalMcpServer({
+    validateUrl: async () => {},
+    aiPostExtractor: async () => [],
+    browser: { launch: async () => ({ newPage: async () => gatedPage }) },
+  });
+  const gatedRes = await gatedMcp.scrapeLinkedInPosts("speech AI", "Singapore", "Postdoc", 10);
+  assert.equal(gatedRes.gated, true);
+  assert.equal(gatedRes.jobs.length, 0);
+
+  // 2. Hiring post extraction + lnkd.in unwrap + chatter filter
+  let expandClicked = false;
+  const mockProviders = {
+    run: async (_prompt, opts) => {
+      assert.equal(opts.webSearch, false);
+      assert.equal(opts.effort, "low");
+      assert.equal(opts.skipSkills, true);
+      return JSON.stringify({
+        jobs: [
+          {
+            postUrl: "https://www.linkedin.com/feed/update/urn:li:activity:9001/",
+            title: "Postdoctoral Fellow in Spoken Language AI",
+            institution: "MBZUAI",
+            country: "United Arab Emirates",
+            applicationUrl: "https://lnkd.in/mbzuai-postdoc",
+            description:
+              "Dr. Jane Doe announced a funded Postdoctoral Fellow opening in Spoken Language AI at MBZUAI in Abu Dhabi. Applicants should submit a CV and research statement via the official link.",
+            eligibility: "PhD in Computer Science or Speech Processing",
+            requiredDocuments: ["CV", "Research Statement"],
+            deadline: null,
+            deadlineText: "Open until filled",
+            isHiringPost: true,
+          },
+          {
+            postUrl: "https://www.linkedin.com/feed/update/urn:li:activity:9002/",
+            title: "Accepted paper at Interspeech",
+            institution: "Some Lab",
+            country: "Unknown",
+            applicationUrl: "",
+            description: "Happy to share our Interspeech paper!",
+            eligibility: "",
+            requiredDocuments: [],
+            deadline: null,
+            deadlineText: "",
+            isHiringPost: false,
+          },
+        ],
+      });
+    },
+  };
+  const feedPage = {
+    url: () => "https://www.linkedin.com/search/results/content/?keywords=hiring",
+    title: async () => "Search | LinkedIn",
+    goto: async () => {},
+    waitForSelector: async () => {},
+    waitForTimeout: async () => {},
+    evaluate: async (fn) => {
+      const src = String(fn);
+      if (src.includes("querySelectorAll(sel).length")) return 1;
+      if (src.includes("see-more")) {
+        expandClicked = true;
+        return;
+      }
+      if (src.includes("scroller.scrollTop")) return false;
+      if (src.includes("authwallPresent")) {
+        return {
+          authwallPresent: false,
+          posts: [
+            {
+              postUrl: "https://www.linkedin.com/feed/update/urn:li:activity:9001/",
+              author: "Dr. Jane Doe",
+              headline: "Associate Professor at MBZUAI",
+              text: "We are hiring a Postdoctoral Fellow in Spoken Language AI at MBZUAI in Abu Dhabi! Apply now at https://lnkd.in/mbzuai-postdoc with your CV.",
+              outboundLinks: [{ url: "https://lnkd.in/mbzuai-postdoc", text: "Apply" }],
+            },
+            {
+              postUrl: "https://www.linkedin.com/feed/update/urn:li:activity:9002/",
+              author: "John",
+              headline: "Researcher",
+              text: "Excited that our Interspeech paper on speech synthesis was accepted!",
+              outboundLinks: [],
+            },
+          ],
+        };
+      }
+      return "We are hiring a Postdoctoral Fellow at MBZUAI";
+    },
+    close: async () => {},
+  };
+  const postsMcp = new PortalMcpServer({
+    validateUrl: async () => {},
+    aiPostExtractor: (posts, opts) =>
+      extractLinkedInPostsWithAi(mockProviders, posts, {
+        ...opts,
+        redirectResolver: async (u) =>
+          u === "https://lnkd.in/mbzuai-postdoc"
+            ? "https://careers.mbzuai.ac.ae/postdoc-speech-ai"
+            : u,
+      }),
+    browser: { launch: async () => ({ newPage: async () => feedPage }) },
+  });
+  const postsRes = await postsMcp.scrapeLinkedInPosts(
+    "speech AI",
+    "United Arab Emirates",
+    "Postdoctoral",
+    10,
+  );
+  assert.equal(expandClicked, true);
+  assert.equal(postsRes.gated, false);
+  assert.equal(postsRes.jobs.length, 1);
+  assert.equal(postsRes.jobs[0].applicationUrl, "https://careers.mbzuai.ac.ae/postdoc-speech-ai");
+  assert.equal(postsRes.jobs[0].official, true);
+  assert.equal(postsRes.jobs[0].country, "United Arab Emirates");
+
+  // 3. search_linkedin_all orchestrates both linkedin + linkedin_posts and forwards roles
+  const calls = [];
+  const comboMcp = new PortalMcpServer({
+    searchFn: async (portalId, args) => {
+      calls.push({ portalId, args });
+      if (portalId === "linkedin") {
+        return {
+          portal: "linkedin",
+          gated: false,
+          warnings: [],
+          jobs: [
+            {
+              url: "https://www.linkedin.com/jobs/view/777001/",
+              title: "Assistant Professor in Speech AI",
+              institution: "UAE University",
+              country: "United Arab Emirates",
+              description: "Full time Assistant Professor position in Speech AI. ".repeat(5),
+              applicationUrl: "https://jobs.uaeu.ac.ae/777001",
+              official: true,
+              browserVerified: true,
+            },
+          ],
+        };
+      }
+      return {
+        portal: "linkedin_posts",
+        gated: false,
+        warnings: [],
+        jobs: [postsRes.jobs[0]],
+      };
+    },
+  });
+  const allRes = await comboMcp.callTool("search_linkedin_all", {
+    query: "speech AI",
+    roles: "Assistant Professor, Postdoc",
+    location: "United Arab Emirates",
+    maxResults: 20,
+  });
+  assert.deepEqual(
+    calls.map((c) => c.portalId),
+    ["linkedin", "linkedin_posts"],
+  );
+  assert.equal(calls[0].args.roles, "Assistant Professor, Postdoc");
+  assert.equal(allRes.jobs.length, 2);
+});

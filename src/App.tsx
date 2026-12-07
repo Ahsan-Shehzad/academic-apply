@@ -69,6 +69,8 @@ import {
   PublicOutlined,
   ExtensionOutlined,
   HelpOutlineRounded,
+  ArrowUpwardRounded,
+  ArrowDownwardRounded,
 } from "@mui/icons-material";
 
 import type { RecordData, Snapshot } from "./types";
@@ -82,9 +84,22 @@ import ApplicationControls, { PortalFieldEditor } from "./ApplicationControls";
 
 import Connectors from "./Connectors";
 import PackageSupport, { PackageRequirements } from "./PackageSupport";
-import AdvancedSearch, { newSearch } from "./AdvancedSearch";
+import AdvancedSearch, {
+  newSearch,
+  newLinkedInSearch,
+} from "./AdvancedSearch";
 import ApplyStart, { packageLabel } from "./ApplyStart";
 import SearchCandidates from "./SearchCandidates";
+import { discoverRoleOptions, jobMatchesRoleFilter } from "./roleFilter";
+import {
+  DISCOVER_SORT_OPTIONS,
+  defaultSortDirection,
+  discoverCountryOptions,
+  discoverSourceOptions,
+  filterDiscoverJobs,
+  sortDiscoverJobs,
+  type SortDirection,
+} from "./discoverFilter";
 
 const NAV = [
   ["Dashboard", SpaceDashboardOutlined],
@@ -1131,6 +1146,7 @@ export default function App() {
 
                 addJob={() => setAddJob(true)}
                 newSearch={() => setSearchEditor(newSearch(data))}
+                newLinkedInSearch={() => setSearchEditor(newLinkedInSearch(data))}
 
                 busy={busy}
               />
@@ -1144,15 +1160,23 @@ export default function App() {
                   subtitle="Saved searches, weekly discovery and a shortlist worth reading."
 
                   action={
-                    <Button
-                      variant="contained"
-
-                      startIcon={<AddRounded />}
-
-                      onClick={() => setSearchEditor(newSearch(data, true))}
-                    >
-                      New search
-                    </Button>
+                    <div className="tag-row">
+                      <Button
+                        variant="contained"
+                        startIcon={<AddRounded />}
+                        onClick={() => setSearchEditor(newSearch(data, true))}
+                      >
+                        New search
+                      </Button>
+                      <Button
+                        variant="outlined"
+                        onClick={() =>
+                          setSearchEditor(newLinkedInSearch(data, true))
+                        }
+                      >
+                        New LinkedIn search
+                      </Button>
+                    </div>
                   }
                 />
 
@@ -1215,6 +1239,9 @@ export default function App() {
                       </p>
 
                       <div className="tag-row">
+                        {s.strategy === "linkedin" && (
+                          <Tag kind="teal">LinkedIn Safe AI</Tag>
+                        )}
                         {s.keywords
 
                           .split(",")
@@ -1974,6 +2001,7 @@ function Discover({
 
   addJob,
   newSearch,
+  newLinkedInSearch,
 
   busy,
 }: {
@@ -1985,6 +2013,7 @@ function Discover({
 
   addJob: () => void;
   newSearch: () => void;
+  newLinkedInSearch: () => void;
 
   busy: string;
 }) {
@@ -1993,48 +2022,66 @@ function Discover({
     [selectedCountries, setSelectedCountries] = useState<string[] | null>(null),
     [countryGroup, setCountryGroup] = useState(""),
     [country, setCountry] = useState("all"),
+    [roleFilter, setRoleFilter] = useState("all"),
     [status, setStatus] = useState("all"),
     [sort, setSort] = useState("match"),
+    [sortDir, setSortDir] = useState<SortDirection>("desc"),
+    [pinnedFirst, setPinnedFirst] = useState(true),
+    [sourceFilter, setSourceFilter] = useState("all"),
+    [deadlineFilter, setDeadlineFilter] = useState("all"),
+    [qualityFilter, setQualityFilter] = useState("all"),
     [ratingFilter, setRatingFilter] = useState("all"),
     [deleting, setDeleting] = useState<RecordData | "all" | null>(null),
     [searchId, setSearchId] = useState("");
 
-  const jobs = data.jobs
+  const hasActiveFilters =
+    !!query.trim() ||
+    country !== "all" ||
+    selectedCountries !== null ||
+    roleFilter !== "all" ||
+    status !== "all" ||
+    sourceFilter !== "all" ||
+    deadlineFilter !== "all" ||
+    qualityFilter !== "all" ||
+    ratingFilter !== "all" ||
+    sort !== "match" ||
+    sortDir !== "desc" ||
+    !pinnedFirst;
 
-    .filter(
-      (j) =>
-        (ratingFilter === "all" ||
-          (ratingFilter === "unrated"
-            ? !j.personalRating
-            : (j.personalRating || 0) >= Number(ratingFilter))) &&
-        (country === "all" || j.country === country) &&
-        (selectedCountries === null || selectedCountries.includes(j.country)) &&
-        (status === "all" ? j.status !== "dismissed" : j.status === status) &&
-        `${j.title} ${j.institution} ${j.country} ${j.focus} ${j.personalNotes || ""}`
-
-          .toLowerCase()
-
-          .includes(query.toLowerCase()),
-    )
-
-    .sort(
-      (a, b) =>
-        Number(b.pinned || false) - Number(a.pinned || false) ||
-        (sort === "rating"
-          ? (b.personalRating || 0) - (a.personalRating || 0)
-          : sort === "institution"
-            ? a.institution.localeCompare(b.institution)
-            : sort === "country"
-              ? a.country.localeCompare(b.country)
-              : sort === "updated"
-                ? Date.parse(b.lastSeen) - Date.parse(a.lastSeen)
-                : sort === "deadline"
-                  ? (Date.parse(a.deadline) || Infinity) -
-                    (Date.parse(b.deadline) || Infinity)
-                  : sort === "newest"
-                    ? Date.parse(b.firstSeen) - Date.parse(a.firstSeen)
-                    : b.match.score - a.match.score),
-    );
+  const jobs = useMemo(
+    () =>
+      sortDiscoverJobs(
+        filterDiscoverJobs(data.jobs, {
+          query,
+          country,
+          selectedCountries,
+          roleFilter,
+          status,
+          ratingFilter,
+          sourceFilter,
+          deadlineFilter,
+          qualityFilter,
+        }),
+        sort,
+        sortDir,
+        pinnedFirst,
+      ),
+    [
+      data.jobs,
+      query,
+      country,
+      selectedCountries,
+      roleFilter,
+      status,
+      ratingFilter,
+      sourceFilter,
+      deadlineFilter,
+      qualityFilter,
+      sort,
+      sortDir,
+      pinnedFirst,
+    ],
+  );
 
   const selectedSearch = searchId || data.searches[0]?.id;
 
@@ -2060,6 +2107,9 @@ function Discover({
               onClick={newSearch}
             >
               New search
+            </Button>
+            <Button variant="outlined" onClick={newLinkedInSearch}>
+              LinkedIn safe search
             </Button>
           </div>
         }
@@ -2214,7 +2264,7 @@ function Discover({
 
         <div className="filter-row">
           <TextField
-            placeholder="Search jobs, institutions or research topics"
+            placeholder="Search jobs, institutions, descriptions or sources"
 
             value={query}
 
@@ -2236,11 +2286,20 @@ function Discover({
 
             onChange={setCountry}
 
-            options={[
-              { value: "all", label: "All countries" },
+            options={discoverCountryOptions(data.countries, data.jobs)}
+          />
 
-              ...Object.values(data.countries).flat(),
-            ]}
+          <FieldSelect
+            label="Job title"
+
+            value={roleFilter}
+
+            onChange={setRoleFilter}
+
+            options={discoverRoleOptions(
+              data.searches,
+              data.searchSuggestions?.roleOptions || [],
+            )}
           />
 
           <FieldSelect
@@ -2259,6 +2318,14 @@ function Discover({
 
               { value: "preparing", label: "Preparing" },
 
+              { value: "ready_for_review", label: "Ready for review" },
+
+              { value: "submitted", label: "Submitted" },
+
+              { value: "interview", label: "Interview" },
+
+              { value: "offer", label: "Offer" },
+
               { value: "dismissed", label: "Dismissed" },
 
               { value: "closed", label: "Closed" },
@@ -2270,24 +2337,83 @@ function Discover({
 
             value={sort}
 
-            onChange={setSort}
+            onChange={(next) => {
+              setSort(next);
+              setSortDir(defaultSortDirection(next));
+            }}
 
+            options={DISCOVER_SORT_OPTIONS.map(({ value, label }) => ({
+              value,
+              label,
+            }))}
+          />
+        </div>
+
+        <div className="filter-row filter-row-secondary">
+          <FieldSelect
+            label="Source"
+            value={sourceFilter}
+            onChange={setSourceFilter}
+            options={discoverSourceOptions(data.jobs)}
+          />
+
+          <FieldSelect
+            label="Deadline"
+            value={deadlineFilter}
+            onChange={setDeadlineFilter}
             options={[
-              { value: "match", label: "Best match" },
-
-              { value: "deadline", label: "Closing first" },
-
-              { value: "newest", label: "Newest discoveries" },
-
-              { value: "rating", label: "My highest rating" },
-
-              { value: "institution", label: "Institution A–Z" },
-
-              { value: "country", label: "Country A–Z" },
-
-              { value: "updated", label: "Recently checked" },
+              { value: "all", label: "Any deadline" },
+              { value: "open", label: "Hide expired" },
+              { value: "closing_soon", label: "Closing within 7 days" },
+              { value: "urgent", label: "Urgent (≤ 3 days)" },
+              { value: "has_deadline", label: "Has stated deadline" },
+              { value: "unknown", label: "Deadline not stated" },
+              { value: "expired", label: "Expired" },
             ]}
           />
+
+          <FieldSelect
+            label="Track & verification"
+            value={qualityFilter}
+            onChange={setQualityFilter}
+            options={[
+              { value: "all", label: "All tracks & quality" },
+              { value: "strong", label: "Strong match (70%+)" },
+              { value: "worth", label: "Worth reviewing (40%+)" },
+              { value: "official", label: "Official employer only" },
+              { value: "verified", label: "Verified source / browser" },
+              { value: "research", label: "Research track" },
+              { value: "teaching", label: "Teaching / faculty track" },
+            ]}
+          />
+
+          <FieldSelect
+            label="My rating"
+            value={ratingFilter}
+            onChange={setRatingFilter}
+            options={[
+              { value: "all", label: "Any rating" },
+              { value: "4", label: "4 stars and above" },
+              { value: "1", label: "Rated" },
+              { value: "unrated", label: "Unrated" },
+            ]}
+          />
+
+          <Button
+            variant="outlined"
+            size="small"
+            aria-label="Toggle sort direction"
+            startIcon={
+              sortDir === "asc" ? (
+                <ArrowUpwardRounded fontSize="small" />
+              ) : (
+                <ArrowDownwardRounded fontSize="small" />
+              )
+            }
+            onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+          >
+            {sortDir === "asc" ? "Ascending" : "Descending"}
+          </Button>
         </div>
       </section>
 
@@ -2324,6 +2450,7 @@ function Discover({
           openJob={openJob}
           query={query}
           countries={selectedCountries}
+          roleFilter={roleFilter}
         />
       ) : (
         <>
@@ -2331,19 +2458,38 @@ function Discover({
             <b>{jobs.length} opportunities</b>
 
             <div className="tag-row">
-              <FieldSelect
-                label="My rating"
-                value={ratingFilter}
-                onChange={setRatingFilter}
-                options={[
-                  { value: "all", label: "Any rating" },
-                  { value: "4", label: "4 stars and above" },
-                  { value: "1", label: "Rated" },
-                  { value: "unrated", label: "Unrated" },
-                ]}
+              <FormControlLabel
+                control={
+                  <Checkbox
+                    size="small"
+                    checked={pinnedFirst}
+                    onChange={(e) => setPinnedFirst(e.target.checked)}
+                  />
+                }
+                label={<small>Pinned listings first</small>}
               />
-
-              <small>Pinned listings first</small>
+              {hasActiveFilters && (
+                <Button
+                  size="small"
+                  onClick={() => {
+                    setQuery("");
+                    setCountry("all");
+                    setCountryGroup("");
+                    setSelectedCountries(null);
+                    setRoleFilter("all");
+                    setStatus("all");
+                    setSourceFilter("all");
+                    setDeadlineFilter("all");
+                    setQualityFilter("all");
+                    setRatingFilter("all");
+                    setSort("match");
+                    setSortDir("desc");
+                    setPinnedFirst(true);
+                  }}
+                >
+                  Clear filters
+                </Button>
+              )}
               <Button
                 color="error"
                 disabled={!!busy || !data.jobs.length}

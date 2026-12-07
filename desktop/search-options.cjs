@@ -19,7 +19,7 @@ const advancedSearchShape = {
   aiModel: z.string().max(200).optional(),
   filters: FilterSchema.optional(),
   maxResults: z.number().int().min(5).max(2000).optional(),
-  strategy: z.enum(["sources", "ai", "hybrid"]).optional(),
+  strategy: z.enum(["sources", "ai", "hybrid", "linkedin"]).optional(),
   depth: z.enum(["quick", "balanced", "thorough"]).optional(),
   browserMode: z.enum(["auto", "http", "headless"]).optional(),
   mcpTools: z

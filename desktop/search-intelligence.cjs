@@ -36,17 +36,34 @@ function normalizeRoles(values) {
 }
 function roleMatches(title, roles) {
   const text = normalize(title);
+  if (
+    /\b(?:phd\s*studentship|internship|intern\b|administrative\s*assistant|technician)\b/.test(
+      text,
+    )
+  )
+    return false;
+  const openRankFaculty =
+    /\b(?:open\s*rank|all\s*ranks?)\b.*\b(?:faculty|professor)\b|\bfaculty\s+(?:position|positions|member|members|opening|openings|fellow)\b|\bacademic\s+(?:staff|position|positions)\b|\bteaching\s+and\s+research\b/.test(
+      text,
+    ) && !/\bfull\s+professor\s+only\b/.test(text);
   return roles.some((role) => {
     const r = normalize(role);
     if (r === "postdoctoral")
-      return /postdoc|post doc|research fellow|research associate/.test(text);
-    if (r === "assistant professor")
-      return /assistant professor|lecturer|junior ?profess(?:or|ur)|tenure track|førsteamanuensis|universitair docent|maitre de conferences|bitradande lektor/.test(
+      return /postdoc|post doc|research fellow|research associate|research scientist/.test(
         text,
       );
+    if (r === "assistant professor")
+      return (
+        /assistant professor|lecturer|junior ?profess(?:or|ur)|tenure track|førsteamanuensis|universitair docent|maitre de conferences|bitradande lektor/.test(
+          text,
+        ) || openRankFaculty
+      );
     if (r === "lecturer")
-      return /lecturer|lectureship|teaching fellow|instructor|docent/.test(
-        text,
+      return (
+        /lecturer|lectureship|teaching fellow|instructor|docent/.test(text) ||
+        /\bteaching\s+(?:faculty|staff|track)\b|\bfaculty\s+(?:member|members|position|positions)\b/.test(
+          text,
+        )
       );
     return r && ` ${text} `.includes(` ${r} `);
   });

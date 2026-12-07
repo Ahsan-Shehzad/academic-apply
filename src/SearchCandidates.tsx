@@ -1,18 +1,21 @@
 import { useState, useEffect, useRef } from "react";
 import { Alert, Button, MenuItem, TextField } from "@mui/material";
 import type { Snapshot, Call, RecordData } from "./types";
+import { jobMatchesRoleFilter } from "./roleFilter";
 export default function SearchCandidates({
   data,
   call,
   openJob,
   query = "",
   countries = null,
+  roleFilter = "all",
 }: {
   data: Snapshot;
   call: Call;
   openJob: (job: RecordData) => void;
   query?: string;
   countries?: string[] | null;
+  roleFilter?: string;
 }) {
   const [searchKey, setSearchKey] = useState(
       data.searchCoverage?.[0]?.id || "",
@@ -37,6 +40,7 @@ export default function SearchCandidates({
       (!countries ||
         c.country === "Unknown" ||
         countries.includes(c.country)) &&
+      (roleFilter === "all" || jobMatchesRoleFilter(c.title || "", roleFilter)) &&
       `${c.title} ${c.institution} ${c.snippet}`
         .toLowerCase()
         .includes(query.toLowerCase()),

@@ -57,6 +57,11 @@ function taskSummary(task, store) {
     add("Queries remaining", r.queriesRemaining);
     add("Awaiting full details", r.pendingCandidates);
     add("Excluded candidates", r.excludedCandidates);
+    const skippedByFilters = (r.sourceReport || []).reduce(
+      (sum, s) => sum + (s.skippedCount || s.filteredOut || 0),
+      0,
+    );
+    if (skippedByFilters) add("Skipped by filters", skippedByFilters);
     add("Sources attempted", r.sourcesChecked);
     const jobs = (r.jobIds || [])
       .map((id) => store?.get("jobs", id))

@@ -132,6 +132,7 @@ const JobSchema = z.object({
   deadlineTimezone: z.string().max(100).default("Not stated"),
   publishedAt: z.string().nullable().default(null),
   official: z.boolean().default(false),
+  postingKey: z.string().max(120).optional(),
 });
 function canonicalUrl(raw) {
   const u = new URL(raw);
@@ -141,7 +142,27 @@ function canonicalUrl(raw) {
   return u.toString().replace(/\/$/, "");
 }
 function jobKey(job) {
-  return hash(canonicalUrl(job.url));
+  const base = canonicalUrl(job.url);
+  return hash(job.postingKey ? `${base}::${job.postingKey}` : base);
+}
+function isOfficialAcademicUrl(rawUrl, source = {}) {
+  if (source?.kind === "institution") return true;
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^www\./i, "").toLowerCase();
+    if (
+      SOURCES.some(
+        (s) =>
+          s.kind === "board" &&
+          host === new URL(s.base).hostname.replace(/^www\./i, "").toLowerCase(),
+      )
+    )
+      return false;
+    return /\.edu(?:\.[a-z]+)?$|\.ac\.[a-z]+$|\.gov(?:\.[a-z]+)?$|university|universit|uni-|\.cnrs\.fr$|\.inria\.fr$|\.mpg\.de$|\.fraunhofer\.de$/i.test(
+      host,
+    );
+  } catch {
+    return false;
+  }
 }
 function deadlineInfo(job, at = new Date()) {
   if (!job.deadline)
@@ -329,6 +350,7 @@ module.exports = {
   JobSchema,
   canonicalUrl,
   jobKey,
+  isOfficialAcademicUrl,
   deadlineInfo,
   matchJob,
   nextRun,

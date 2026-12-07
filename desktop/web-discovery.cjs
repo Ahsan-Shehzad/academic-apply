@@ -13,9 +13,15 @@ const {
 const {
   safeUrl,
   privateAddress,
+  isGroundingRedirectUrl,
+  resolveGroundingUrl,
   fetchPage,
   extractListing,
 } = require("./discovery.cjs");
+const {
+  needsAiExtraction,
+  extractListingsFromPage,
+} = require("./ai-extractor.cjs");
 const {
   listingDetails,
   readableVacancy,
@@ -41,7 +47,7 @@ const LINK_SCHEMA = {
   properties: {
     queries: {
       type: "array",
-      maxItems: 4,
+      maxItems: 6,
       items: {
         type: "object",
         additionalProperties: false,
@@ -153,7 +159,47 @@ function parseLinks(value, batch) {
   }
   return { queries, candidates };
 }
-const WEB_BATCH_SIZE = 2;
+const WEB_BATCH_SIZE = 4;
+
+async function mapConcurrent(items, limit, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
+
+async function resolveCandidateLinks(candidates, signal) {
+  const resolveOne = async (raw) => {
+    if (!raw || !isGroundingRedirectUrl(raw)) return raw;
+    try {
+      const resolved = await resolveGroundingUrl(raw, signal);
+      return publicLink(resolved) || raw;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return raw;
+    }
+  };
+  const resolved = await mapConcurrent(candidates, 6, async (c) => {
+    const url = await resolveOne(c.url);
+    const evidenceUrl = await resolveOne(c.evidenceUrl);
+    const alternateUrls = [
+      ...new Set(
+        (await Promise.all((c.alternateUrls || []).map(resolveOne)))
+          .map(publicLink)
+          .filter(Boolean),
+      ),
+    ];
+    return { ...c, url, evidenceUrl, alternateUrls };
+  });
+  return [...new Map(resolved.map((c) => [c.url, c])).values()];
+}
 
 async function collectLinks(
   providers,
@@ -163,13 +209,15 @@ async function collectLinks(
   signal?.throwIfAborted();
   const activities = [];
   const output = await providers.run(
-    `Today is ${new Date().toISOString().slice(0, 10)}. Find current open or newly advertised vacancies. Exclude announcements explicitly closed, expired or archived; keep plausible ads with unclear dates for later verification. Use native internet search efficiently (at most 3-4 concise searches per query) to run EACH of the ${batch.length} queries below. This is URL discovery, not full listing drafting. Collect up to 12 distinct vacancy detail links per query (24 total). Prefer original employer announcements; include relevant academic portals too. Use the supplied query id for every result. Keep exact advertised titles, institutions, location and a concise evidence excerpt under 220 characters; use Unknown / Institution not identified when not stated. Do not guess URLs or details. Include only links actually returned by your search tools, not invented links or generic search homepages. alternateUrls may contain an official employer equivalent ONLY if retrieved. Do not discard a plausible role merely because its full page is blocked or because it lacks the exact specialist keyword. Broad computing/AI faculty roles are intentionally relevant alongside specialist research. Report unavailable if your internet search tool cannot run. Do not pretend a query was executed. Search snippets are provisional, not verified listing text. No shell, local files, email, form actions, scraping Google HTML or bypassing site restrictions. Return ONLY concise JSON without extra prose. Query data:\n${JSON.stringify(batch)}`,
+    `Today is ${new Date().toISOString().slice(0, 10)}. Find current open or newly advertised vacancies. Exclude announcements explicitly closed, expired or archived; keep plausible ads with unclear dates for later verification. Use native internet search efficiently (at most 3-4 concise searches per query) to run EACH of the ${batch.length} queries below. This is URL discovery, not full listing drafting. Collect up to 12 distinct vacancy detail links per query (${batch.length * 12} total). Prefer original employer announcements; include relevant academic portals too. Use the supplied query id for every result. Keep exact advertised titles, institutions, location and a concise evidence excerpt under 220 characters; use Unknown / Institution not identified when not stated. Do not guess URLs or details. Include only links actually returned by your search tools, not invented links or generic search homepages. alternateUrls may contain an official employer equivalent ONLY if retrieved. Do not discard a plausible role merely because its full page is blocked or because it lacks the exact specialist keyword. Broad computing/AI faculty roles are intentionally relevant alongside specialist research. Report unavailable if your internet search tool cannot run. Do not pretend a query was executed. Search snippets are provisional, not verified listing text. No shell, local files, email, form actions, scraping Google HTML or bypassing site restrictions. Return ONLY concise JSON without extra prose. Query data:\n${JSON.stringify(batch)}`,
     {
       workflow: "discovery",
       taskId: task?.id,
       webSearch: true,
       researchMode: "links",
       readOnlyTools: true,
+      effort: "low",
+      skipSkills: true,
       skipConsent,
       outputSchema: LINK_SCHEMA,
       timeout: 300000,
@@ -179,7 +227,9 @@ async function collectLinks(
     },
   );
   signal?.throwIfAborted();
-  return { ...parseLinks(parseJson(output), batch), activities };
+  const parsed = parseLinks(parseJson(output), batch);
+  parsed.candidates = await resolveCandidateLinks(parsed.candidates, signal);
+  return { ...parsed, activities };
 }
 function candidateKey(url) {
   return hash(canonicalUrl(url));
@@ -318,8 +368,32 @@ class WebDiscovery {
     return saved.job.id;
   }
   async readCandidate(candidate, search, task, signal) {
+    if (
+      isGroundingRedirectUrl(candidate.url) ||
+      candidate.alternateUrls?.some(isGroundingRedirectUrl)
+    ) {
+      const [resolved] = await resolveCandidateLinks([candidate], signal);
+      if (
+        resolved &&
+        (resolved.url !== candidate.url ||
+          JSON.stringify(resolved.alternateUrls) !==
+            JSON.stringify(candidate.alternateUrls))
+      ) {
+        candidate = {
+          ...candidate,
+          url: resolved.url,
+          evidenceUrl: resolved.evidenceUrl,
+          alternateUrls: resolved.alternateUrls,
+        };
+        this.update(candidate, {
+          url: resolved.url,
+          evidenceUrl: resolved.evidenceUrl,
+          alternateUrls: resolved.alternateUrls,
+        });
+      }
+    }
     for (const url of [
-      ...new Set([...candidate.alternateUrls, candidate.url]),
+      ...new Set([...(candidate.alternateUrls || []), candidate.url]),
     ].slice(0, 4)) {
       signal?.throwIfAborted();
       try {
@@ -338,12 +412,12 @@ class WebDiscovery {
         }
         // Render only pages already allowed/read by the public reader. This is
         // for JavaScript content, never a CAPTCHA or robots/403 bypass.
-        if (
-          search.browserMode !== "http" &&
-          (search.browserMode === "headless" ||
-            !job ||
-            job.description.length < 200)
-        ) {
+        const needsRender =
+          !job ||
+          job.description.length < 200 ||
+          (search.browserMode === "headless" &&
+            needsAiExtraction(job, page.html));
+        if (search.browserMode !== "http" && needsRender) {
           if (!this.renderer)
             this.renderer =
               new (require("./public-page-browser.cjs").PublicPageBrowser)();
@@ -357,6 +431,46 @@ class WebDiscovery {
             job = extractListing(page.html, page.url, source);
           }
         }
+        if (
+          this.store.settings().cloudConsent &&
+          this.providers?.run &&
+          needsAiExtraction(job, page.html)
+        ) {
+          try {
+            const extracted = await extractListingsFromPage(
+              this.providers,
+              page,
+              { candidate, search, signal, task },
+            );
+            if (extracted.length) {
+              const promotedIds = [];
+              for (const item of extracted) {
+                const id = this.promote(
+                  candidate,
+                  item,
+                  search,
+                  page.method || "public_page",
+                );
+                if (id) promotedIds.push(id);
+              }
+              if (promotedIds.length) {
+                this.update(candidate, {
+                  status: "imported",
+                  jobId: promotedIds[0],
+                  lastVerifiedAt: now(),
+                });
+                return promotedIds;
+              }
+              if (
+                this.store.get("jobCandidates", candidate.id)?.status ===
+                "excluded"
+              )
+                return null;
+            }
+          } catch (aiError) {
+            if (signal?.aborted) throw aiError;
+          }
+        }
         if (!job)
           throw (
             parseError || new Error("No readable vacancy after page rendering")
@@ -367,7 +481,7 @@ class WebDiscovery {
           search,
           page.method || "public_page",
         );
-        if (id) return id;
+        if (id) return [id];
         if (
           this.store.get("jobCandidates", candidate.id)?.status === "excluded"
         )
@@ -493,6 +607,7 @@ class WebDiscovery {
       };
       const cap = Math.min(2000, search.maxResults || budget.results);
       let recoveryCalls = 0;
+      const unresolvedIds = new Set();
       this.activeRun = { jobIds, cap };
       const attemptedDetails = new Set();
       const pendingCandidates = () =>
@@ -558,45 +673,31 @@ class WebDiscovery {
                     Math.round((result.detailsAttempted / budget.details) * 65),
                   ),
               });
-              const id = await this.readCandidate(c, search, task, signal);
-              if (id) jobIds.add(id);
+              const promoted = await this.readCandidate(c, search, task, signal);
+              for (const id of [].concat(promoted || []))
+                if (id) jobIds.add(id);
               checkpoint();
             }
           }),
         );
-        const unresolved = candidates
-          .map((c) => this.store.get("jobCandidates", c.id))
-          .filter((c) => c && c.status === "needs_review");
-        for (
-          let i = 0;
-          i < unresolved.length &&
-          recoveryCalls < budget.recovery &&
-          Date.now() < deadline &&
-          jobIds.size < cap;
-          i += 5
-        ) {
-          signal?.throwIfAborted();
-          recoveryCalls++;
-          const recovered = await this.recoverCandidates(
-            unresolved.slice(i, i + Math.min(5, cap - jobIds.size)),
-            search,
-            task,
-            signal,
-          );
-          for (const id of recovered) jobIds.add(id);
-          result.recoveredCount += new Set(recovered).size;
-          checkpoint();
+        for (const c of candidates) {
+          const current = this.store.get("jobCandidates", c.id);
+          if (current && current.status === "needs_review")
+            unresolvedIds.add(c.id);
         }
       };
       // Revisit retained unresolved candidates before issuing another broad search.
       if (pendingCandidates().length)
         await details(Math.min(12, Math.ceil(budget.details / 3)));
+      const searchCutoff =
+        started + Math.round(budget.minutes * 60000 * 0.6);
       for (
         let offset = 0;
         offset < selected.length &&
         candidateIds.size < budget.candidates &&
         jobIds.size < cap &&
-        Date.now() < deadline;
+        Date.now() < deadline &&
+        (offset === 0 || Date.now() < searchCutoff);
         offset += WEB_BATCH_SIZE
       ) {
         signal?.throwIfAborted();
@@ -695,6 +796,42 @@ class WebDiscovery {
       }
       if (Date.now() < deadline && jobIds.size < cap)
         await details(budget.details - result.detailsAttempted);
+      const unresolved = [...unresolvedIds]
+        .map((id) => this.store.get("jobCandidates", id))
+        .filter((c) => c && c.status === "needs_review")
+        .sort(
+          (a, b) =>
+            candidatePriority(
+              b,
+              search,
+              this.store.get("profile", "main")?.data,
+            ) -
+            candidatePriority(
+              a,
+              search,
+              this.store.get("profile", "main")?.data,
+            ),
+        );
+      for (
+        let i = 0;
+        i < unresolved.length &&
+        recoveryCalls < budget.recovery &&
+        Date.now() < deadline &&
+        jobIds.size < cap;
+        i += 5
+      ) {
+        signal?.throwIfAborted();
+        recoveryCalls++;
+        const recovered = await this.recoverCandidates(
+          unresolved.slice(i, i + Math.min(5, cap - jobIds.size)),
+          search,
+          task,
+          signal,
+        );
+        for (const id of recovered) jobIds.add(id);
+        result.recoveredCount += new Set(recovered).size;
+        checkpoint();
+      }
       checkpoint();
       result.budgetReached =
         Date.now() >= deadline ||

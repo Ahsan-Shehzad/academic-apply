@@ -619,7 +619,7 @@ test("complete ad extraction recognizes employer deadline wording and explicitly
   );
 });
 
-test("query planning deduplicates portal queries, WebDiscovery batches 2 queries with action headroom, and city-country inference matches Gulf portals", async () => {
+test("query planning deduplicates portal queries, WebDiscovery batches up to 4 queries at low effort, and city-country inference matches Gulf portals", async () => {
   const { inferCountry } = require("../desktop/discovery.cjs");
   assert.equal(inferCountry("Manama (On-site)"), "Bahrain");
   assert.equal(inferCountry("Abu Dhabi (On-site)"), "United Arab Emirates");
@@ -653,11 +653,15 @@ test("query planning deduplicates portal queries, WebDiscovery batches 2 queries
   await fixture(async (store) => {
     const batchSizes = [];
     const limits = [];
+    const efforts = [];
+    const skipSkillsFlags = [];
     const providers = {
       run: async (prompt, options) => {
         const batch = JSON.parse(prompt.split("Query data:\n")[1]);
         batchSizes.push(batch.length);
         limits.push(options.webActionLimit);
+        efforts.push(options.effort);
+        skipSkillsFlags.push(options.skipSkills);
         return JSON.stringify({
           queries: batch.map((q) => ({
             id: q.id,
@@ -679,7 +683,271 @@ test("query planning deduplicates portal queries, WebDiscovery batches 2 queries
       () => {},
       new AbortController().signal,
     );
-    assert.ok(batchSizes.length > 0 && batchSizes.every((n) => n <= 2));
+    assert.ok(batchSizes.length > 0 && batchSizes.every((n) => n <= 4));
     assert.ok(limits.every((l) => l >= 40));
+    assert.ok(efforts.every((e) => e === "low"));
+    assert.ok(skipSkillsFlags.every((s) => s === true));
+  });
+});
+
+test("grounding redirect resolver unwraps vertexaisearch URLs, rejects private targets, and detects Imperva challenge walls", async () => {
+  const {
+    isGroundingRedirectUrl,
+    resolveGroundingUrl,
+    isChallengeHtml,
+    safeUrl,
+  } = require("../desktop/discovery.cjs");
+  const { isOfficialAcademicUrl } = require("../desktop/core.cjs");
+  const vUrl =
+    "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ123";
+  assert.equal(isGroundingRedirectUrl(vUrl), true);
+  assert.equal(isGroundingRedirectUrl("https://jobs.uaeu.ac.ae/4094"), false);
+
+  const resolved = await resolveGroundingUrl(
+    vUrl,
+    new AbortController().signal,
+    async () =>
+      new Response("", {
+        status: 302,
+        headers: { location: "https://jobs.uaeu.ac.ae/Postings/PostingDetails/4094" },
+      }),
+    async (u) => new URL(u),
+  );
+  assert.equal(
+    resolved,
+    "https://jobs.uaeu.ac.ae/Postings/PostingDetails/4094",
+  );
+
+  await assert.rejects(
+    resolveGroundingUrl(
+      vUrl,
+      new AbortController().signal,
+      async () =>
+        new Response("", {
+          status: 302,
+          headers: { location: "https://127.0.0.1/internal" },
+        }),
+      safeUrl,
+    ),
+    /Private network/i,
+  );
+
+  assert.equal(
+    isChallengeHtml(
+      "<html><title>Pardon Our Interruption</title><script>window.reeseSkipExpirationCheck = true;</script></html>",
+    ),
+    true,
+  );
+  assert.equal(isOfficialAcademicUrl("https://portal.nu.edu.om/jobs/1"), true);
+  assert.equal(
+    isOfficialAcademicUrl("https://jobs.chronicle.com/job/123"),
+    false,
+  );
+});
+
+test("fast tool-free AI extractor rescues messy university banner pages and splits multi-vacancy pages", () =>
+  fixture(async (store) => {
+    const { needsAiExtraction } = require("../desktop/ai-extractor.cjs");
+    assert.equal(
+      needsAiExtraction(
+        {
+          title: "Welcome to National University",
+          institution: "Institution not identified",
+          description: body,
+        },
+        body,
+      ),
+      true,
+    );
+
+    const providers = {
+      run: async (prompt, options) => {
+        if (options.researchMode === "links") {
+          const batch = JSON.parse(prompt.split("Query data:\n")[1]);
+          options.onWebActivity?.({
+            type: "search",
+            queries: batch.map((q) => q.query),
+            stage: "completed",
+          });
+          return JSON.stringify({
+            queries: batch.map((q) => ({
+              id: q.id,
+              status: "searched",
+              note: "ok",
+            })),
+            candidates: [
+              link(batch[0], "utb", {
+                url: "https://www.utb.edu.bh/job-opportunities",
+                evidenceUrl: "https://www.utb.edu.bh/job-opportunities",
+                title: "Academic Vacancies in Computing",
+                institution: "University of Technology Bahrain",
+                country: "Bahrain",
+              }),
+            ],
+          });
+        }
+        assert.equal(options.webSearch, false);
+        assert.equal(options.effort, "low");
+        return JSON.stringify({
+          jobs: [
+            {
+              title: "Assistant Professor in Computer Science",
+              institution: "University of Technology Bahrain",
+              country: "Bahrain",
+              detailUrl: "https://www.utb.edu.bh/job-opportunities",
+              applicationUrl: "https://www.utb.edu.bh/apply-cs",
+              description: body,
+              eligibility: "PhD in Computer Science required.",
+              requiredDocuments: ["Academic CV"],
+              deadline: "2099-12-31",
+              deadlineText: "2099-12-31",
+              isClosed: false,
+            },
+            {
+              title: "Lecturer in Software Engineering",
+              institution: "University of Technology Bahrain",
+              country: "Bahrain",
+              detailUrl: "https://www.utb.edu.bh/job-opportunities",
+              applicationUrl: "https://www.utb.edu.bh/apply-se",
+              description: body.replaceAll("speech AI", "software engineering"),
+              eligibility: "Master or PhD in Software Engineering.",
+              requiredDocuments: ["Academic CV"],
+              deadline: "2099-12-31",
+              deadlineText: "2099-12-31",
+              isClosed: false,
+            },
+          ],
+        });
+      },
+    };
+    const discovery = new Discovery(store, providers);
+    discovery.fetchPage = async (url) => ({
+      url,
+      html: `<html><h1>Welcome to UTB Careers</h1><main>${body} <a href="https://www.utb.edu.bh/apply-cs">Apply CS</a> <a href="https://www.utb.edu.bh/apply-se">Apply SE</a></main></html>`,
+    });
+    const r = await new WebDiscovery(store, discovery, providers).run(
+      search({
+        countries: ["Bahrain"],
+        roles: ["Assistant Professor", "Lecturer"],
+        keywords: "computer science, software engineering",
+        filters: {
+          includeUnknownDates: true,
+          includeUnknownCountry: true,
+          officialOnly: true,
+        },
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    assert.equal(r.fullListings, 2);
+    const saved = store.list("jobs");
+    assert.equal(saved.length, 2);
+    assert.ok(saved.every((j) => j.official === true));
+  }));
+
+test("high-recall role matching accepts open-rank faculty titles and runSearch retries stale connectors while surfacing skip reasons", async () => {
+  assert.equal(
+    roleMatches("Open Rank Faculty Positions in Computer Science", [
+      "Assistant Professor",
+    ]),
+    true,
+  );
+  assert.equal(
+    roleMatches("Faculty positions in Electronic and Computer Engineering", [
+      "Assistant Professor",
+    ]),
+    true,
+  );
+  assert.equal(
+    roleMatches("Junior Research Scientist (Computer Science)", [
+      "Postdoctoral",
+    ]),
+    true,
+  );
+  assert.equal(
+    roleMatches("PhD Studentship in Speech AI", ["Assistant Professor"]),
+    false,
+  );
+
+  await fixture(async (store) => {
+    const oldDate = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    const freshDate = new Date().toISOString();
+    store.put("sources", {
+      id: "kaust",
+      status: "needs_browser",
+      checkedAt: oldDate,
+    });
+    store.put("sources", {
+      id: "khalifa",
+      status: "needs_browser",
+      checkedAt: freshDate,
+    });
+    let checkedSources = [];
+    const discovery = new Discovery(store, {
+      run: async () => {
+        throw new Error("no web search");
+      },
+    });
+    discovery.search = async (s) => {
+      checkedSources = s.sources;
+      return {
+        jobIds: [],
+        added: 0,
+        updated: 0,
+        failed: 0,
+        sourcesChecked: s.sources.length,
+        sourceReport: [],
+      };
+    };
+    const connectors = {
+      catalog: () => [],
+      run: async (_id, _tool, _args, reader, _task, signal) => {
+        const res = await reader.import("https://www.higheredjobs.com/job/1", signal, null, {
+          mcpRecord: {
+            title: "Lecturer in Computer Science",
+            institution: "Board Posting",
+            country: "United Arab Emirates",
+            description: body,
+            browserVerified: true,
+            official: false,
+          },
+        });
+        assert.equal(res, null);
+        return { jobIds: [], failed: 0, skipped: 1, message: "0 listings imported · 1 skipped by filters · 0 pages unavailable." };
+      },
+    };
+    store.put("connectors", {
+      id: "mcp-portal-browser",
+      name: "Portal MCP",
+      type: "mcp",
+      enabled: true,
+    });
+    const r = await runSearch(
+      { store, discovery, connectors },
+      search({
+        countries: ["United Arab Emirates", "Saudi Arabia"],
+        roles: ["Lecturer"],
+        sources: ["kaust", "khalifa"],
+        strategy: "hybrid",
+        filters: { officialOnly: true },
+        mcpTools: [
+          {
+            connectorId: "mcp-portal-browser",
+            tool: "search_all_major_portals",
+            arguments: {},
+          },
+        ],
+      }),
+      () => {},
+      new AbortController().signal,
+    );
+    assert.deepEqual(checkedSources, ["kaust"]);
+    const mcpReport = r.sourceReport.find((s) => s.id === "mcp-portal-browser");
+    assert.equal(mcpReport.skippedCount, 1);
+    assert.equal(mcpReport.skipReasons.officialOnly, 1);
+    assert.match(mcpReport.message, /1 officialOnly/);
+    const { taskSummary } = require("../desktop/task-summary.cjs");
+    const summary = taskSummary({ kind: "search", status: "completed", result: r }, store);
+    assert.ok(summary.metrics.some((m) => m.label === "Skipped by filters" && m.value === 1));
   });
 });

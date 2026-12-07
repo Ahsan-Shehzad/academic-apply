@@ -565,7 +565,7 @@ class Providers {
       return await this.runProvider(provider, prompt, {
         ...options,
         model,
-        effort: settings.effort,
+        effort: options.effort || settings.effort,
       });
     } catch (error) {
       if (
@@ -582,7 +582,7 @@ class Providers {
         return await this.runProvider(other, prompt, {
           ...options,
           model: settings.models?.[other] || "",
-          effort: settings.effort,
+          effort: options.effort || settings.effort,
         });
       }
       throw error;
@@ -659,7 +659,9 @@ class Providers {
     if (!detected.file) throw new Error(detected.message);
     const runId = options.taskId || crypto.randomUUID();
     const timeout = options.timeout || 180000;
-    const skills = selectedSkills(options.workflow || "discovery");
+    const skills = options.skipSkills
+      ? []
+      : selectedSkills(options.workflow || "discovery");
     if (skills.length)
       this.emit("ai-progress", {
         taskId: runId,

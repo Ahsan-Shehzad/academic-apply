@@ -23,6 +23,7 @@ const {
   JobSchema,
   canonicalUrl,
   jobKey,
+  isOfficialAcademicUrl,
   matchJob,
   id,
   now,
@@ -182,7 +183,82 @@ function robotsAllowed(text, pathname) {
   );
   return !rules.length || rules[0].allow;
 }
+function isGroundingRedirectUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return (
+      u.protocol === "https:" &&
+      u.hostname === "vertexaisearch.cloud.google.com" &&
+      /^\/grounding(?:-api)?-redirect(?:\/|$)/i.test(u.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+function isShortRedirectUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === "https:" && /^(?:www\.)?lnkd\.in$/i.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+async function resolveRedirectUrl(
+  rawUrl,
+  signal,
+  shouldFollow = (u) => isGroundingRedirectUrl(u) || isShortRedirectUrl(u),
+  fetcher = requestWithRetry,
+  validate = safeUrl,
+) {
+  if (!shouldFollow(rawUrl)) return rawUrl;
+  let current = (await validate(rawUrl)).toString();
+  for (let hop = 0; hop < 3 && shouldFollow(current); hop++) {
+    const response = await fetcher(current, {
+      redirect: "manual",
+      headers: {
+        "User-Agent": "AcademicApply/1.0 (personal academic vacancy research)",
+      },
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(10000)])
+        : AbortSignal.timeout(10000),
+    });
+    await response.body?.cancel().catch(() => {});
+    if (response.status >= 300 && response.status < 400) {
+      const next = response.headers.get("location");
+      if (!next) break;
+      current = (await validate(new URL(next, current).toString())).toString();
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+async function resolveGroundingUrl(
+  rawUrl,
+  signal,
+  fetcher = requestWithRetry,
+  validate = safeUrl,
+) {
+  return resolveRedirectUrl(
+    rawUrl,
+    signal,
+    isGroundingRedirectUrl,
+    fetcher,
+    validate,
+  );
+}
+function isChallengeHtml(html) {
+  const s = String(html || "");
+  return (
+    /captcha|verify you are human|just a moment\.\.\.|pardon our interruption|reeseSkipExpirationCheck|_Incapsula_Resource|access denied|unusual traffic/i.test(
+      s.slice(0, 18000),
+    ) && s.length < 100000
+  );
+}
 async function fetchPage(url, signal) {
+  if (isGroundingRedirectUrl(url)) {
+    url = await resolveGroundingUrl(url, signal);
+  }
   const u = await safeUrl(url);
   let robots = robotsCache.get(u.origin);
   if (!robots || Date.now() - robots.at > 3600000) {
@@ -209,12 +285,7 @@ async function fetchPage(url, signal) {
       "Automated access is disallowed by this source. Open it manually or import an official employer link.",
     );
   const result = await rawFetch(url, signal);
-  if (
-    /captcha|verify you are human|just a moment\.\.\.|access denied|unusual traffic/i.test(
-      result.html.slice(0, 18000),
-    ) &&
-    result.html.length < 100000
-  )
+  if (isChallengeHtml(result.html))
     throw new Error("Source requires a browser or human verification.");
   return result;
 }
@@ -411,22 +482,14 @@ function extractListing(html, url, source = {}) {
       const href = new URL($(el).attr("href"), url).toString();
       if (
         /apply|application portal|apply now/i.test(clean($(el).text())) &&
-        href.startsWith("https:")
+        href.startsWith("https:") &&
+        !/linkedin\.com\/jobs\/search/i.test(href) &&
+        !/JOB_DETAILS_SIMILAR_JOBS_CARD/i.test(href)
       )
         links.push(href);
     } catch {}
   });
-  const official =
-    source.kind === "institution" ||
-    (!SOURCES.some(
-      (s) =>
-        s.kind === "board" &&
-        new URL(url).hostname.replace(/^www\./, "") ===
-          new URL(s.base).hostname.replace(/^www\./, ""),
-    ) &&
-      /\.edu(?:\.[a-z]+)?$|\.ac\.[a-z]+$|university|universit|uni-|\.cnrs\.fr$|\.edu\.sa$|\.edu\.qa$/i.test(
-        new URL(url).hostname,
-      ));
+  const official = isOfficialAcademicUrl(url, source);
   return JobSchema.parse({
     title,
     institution: clean(organization),
@@ -516,7 +579,7 @@ class Discovery {
   ) {
     const key = jobKey(job);
     let existing = this.store.get("jobs", key);
-    if (!existing && aliases.length)
+    if (!existing && aliases.length && !job.postingKey)
       existing = this.store
         .list("jobs")
         .find((x) =>
@@ -681,11 +744,15 @@ class Discovery {
       async (_name, args) => {
         if (++reads > Math.min(12, request.pageReadLimit || 6))
           throw new Error("Public page read limit reached");
-        await safeUrl(args.url);
-        if (/\/login|\/signin|\/auth|mail\.google|outlook\./i.test(args.url))
+        const targetUrl = isGroundingRedirectUrl(args.url)
+          ? await resolveGroundingUrl(args.url, signal)
+          : args.url;
+        await safeUrl(targetUrl);
+        if (/\/login|\/signin|\/auth|mail\.google|outlook\./i.test(targetUrl))
           throw new Error("Only public vacancy pages are supported");
         task?.({ message: "Reading official public vacancy evidence" });
-        const page = await (this.fetchPage || fetchPage)(args.url, signal);
+        const page = await (this.fetchPage || fetchPage)(targetUrl, signal);
+        pages.set(targetUrl, page);
         pages.set(args.url, page);
         const listing = extractListing(page.html, page.url, {});
         return {
@@ -993,6 +1060,10 @@ class Discovery {
             : search.countries.some((c) =>
                 require("./core.cjs").COUNTRIES[s.region]?.includes(c),
               ))),
+    ).sort(
+      (a, b) =>
+        Number(a.region === "All") - Number(b.region === "All") ||
+        Number(a.kind !== "institution") - Number(b.kind !== "institution"),
     );
     if (sources.length > 12) {
       const key = "source-rotation-" + (search.id || "adhoc");
@@ -1163,7 +1234,9 @@ class Discovery {
           extractJsonLd(cheerio.load(p.html)),
         );
         let candidates = 0,
-          detailErrors = 0;
+          detailErrors = 0,
+          filteredOut = 0,
+          filteredOfficial = 0;
         let detailIssue = null;
         for (const ld of embedded) {
           if (ld.url) {
@@ -1222,20 +1295,40 @@ class Discovery {
           seenDetails.add(link.url);
           visited++;
           try {
-            const detail = await (this.fetchPage || fetchPage)(
+            let detail = await (this.fetchPage || fetchPage)(
               link.url,
               signal,
             );
-            const job = extractListing(detail.html, detail.url, source);
+            let job = extractListing(detail.html, detail.url, source);
             if (
-              !suitable(job, search) ||
+              search.browserMode !== "http" &&
+              job.description.length < 200 &&
+              typeof this.renderPage === "function"
+            ) {
+              try {
+                const rendered = await this.renderPage(detail.url, signal);
+                if (rendered?.html) {
+                  detail = rendered;
+                  job = extractListing(detail.html, detail.url, source);
+                }
+              } catch {}
+            }
+            if (!suitable(job, search)) {
+              filteredOut++;
+              continue;
+            }
+            if (
               !advancedMatch(
                 job,
                 search,
                 this.store.get("profile", "main")?.data,
               )
-            )
+            ) {
+              filteredOut++;
+              if (search.filters?.officialOnly && !job.official)
+                filteredOfficial++;
               continue;
+            }
             const result = this.save(job, source.name);
             jobIds.push(result.job.id);
             task({ message: `Saved ${job.title} · ${job.institution}` });
@@ -1263,16 +1356,20 @@ class Discovery {
             candidateCount: unique.length,
             savedCount: candidates,
             detailErrors,
+            filteredOut,
+            filteredOfficial,
             message: detailErrors
               ? `${detailErrors} detail pages unavailable. ${detailIssue.message}`
               : links.length
-                ? `${unique.length} candidate links found.`
+                ? `${unique.length} candidate links found${filteredOut ? ` · ${filteredOut} skipped by filters${filteredOfficial ? ` (${filteredOfficial} non-official)` : ""}` : ""}.`
                 : "No readable vacancy links extracted.",
             action:
               detailIssue?.action ||
               (!links.length
                 ? "Use provider research or open the official search."
-                : ""),
+                : filteredOfficial && !candidates
+                  ? "Disable 'Official employer listings only' to keep board listings."
+                  : ""),
           }),
         );
         this.store.put("sources", {
@@ -1766,6 +1863,12 @@ module.exports = {
   Discovery,
   privateAddress,
   safeUrl,
+  isGroundingRedirectUrl,
+  isShortRedirectUrl,
+  resolveRedirectUrl,
+  resolveGroundingUrl,
+  isChallengeHtml,
+  isOfficialAcademicUrl,
   robotsAllowed,
   fetchPage,
   rawFetch,

@@ -1,3 +1,5 @@
+fda4e81be52454ae75bb10e9865b20f001de284af75ee90351c3c43645d750ee  AcademicApply-Setup-1.9.8.exe
+180b15d6f33acf78b5a16a302e77f0cbc1ad72d33a34ab36d100c91fd27f514a  AcademicApply-Setup-1.9.8.exe.blockmap
 6eef4e4f7832aec7a874633dc1ca2bcce6072e2a65a9c0619bb3a06b53d6f6f0  AcademicApply-Setup-1.9.7.exe
 cb04c2b2abb287a6a012ceefc445f73291d7a99e1905e248ef85c8d726da302d  AcademicApply-Setup-1.9.7.exe.blockmap
 803d4a8ef724bd02c680472254cacefad359bbca48c98a8a157dd5fd6061bb74  AcademicApply-Setup-1.9.6.exe

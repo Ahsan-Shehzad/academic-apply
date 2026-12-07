@@ -1,15 +1,23 @@
 "use strict";
 const { suitable } = require("./discovery.cjs");
 const { WebDiscovery } = require("./web-discovery.cjs");
-const { SOURCES } = require("./core.cjs");
+const {
+  SOURCES,
+  JobSchema,
+  deadlineInfo,
+  isOfficialAcademicUrl,
+  now,
+} = require("./core.cjs");
+const { roleMatches } = require("./search-intelligence.cjs");
 const { expandArguments, advancedMatch } = require("./search-options.cjs");
 const { accessIssue, sourceOutcome } = require("./source-access.cjs");
 async function runSearch(
-  { store, discovery, connectors },
+  { store, discovery, connectors, portalMcp },
   search,
   task,
   signal,
   forceAI,
+  options = {},
 ) {
   const beforeIds = new Set(store.list("jobs").map((j) => j.id));
   const strategy =
@@ -20,13 +28,26 @@ async function runSearch(
         : "sources";
   const engine = Object.create(discovery);
   engine.providers = {
-    run: (prompt, options = {}) =>
+    run: (prompt, opts = {}) =>
       discovery.providers.run(prompt, {
-        ...options,
+        ...opts,
         ...(search.aiProvider ? { provider: search.aiProvider } : {}),
         ...(search.aiModel ? { model: search.aiModel } : {}),
       }),
   };
+  if (strategy === "linkedin") {
+    return require("./linkedin-workflow.cjs").runLinkedInWorkflow(
+      {
+        store,
+        discovery: engine,
+        portalMcp: portalMcp || connectors?.portalMcp,
+      },
+      search,
+      task,
+      signal,
+      options,
+    );
+  }
   const scoped = { ...search, providerResearch: strategy !== "sources" };
   if (strategy === "ai" && !store.settings().cloudConsent)
     throw new Error(
@@ -46,6 +67,7 @@ async function runSearch(
     store.settings().providerWebResearch !== false;
   const selectedSources = search.sources || [];
   const catalog = connectors?.catalog?.() || [];
+  const DAY_MS = 24 * 60 * 60 * 1000;
   const reliable = selectedSources.filter((id) => {
     const source = SOURCES.find((s) => s.id === id),
       record = catalog.find((c) => c.id === id);
@@ -53,11 +75,23 @@ async function runSearch(
     if (source.access === "employer-api")
       return !!store.get("connectors", id)?.boards?.length;
     const health = store.get("sources", id) || record?.releaseCheck;
-    return (
-      health?.status === "available" ||
-      (!health && ["academictransfer", "uniroles"].includes(id))
-    );
+    if (!health || health.status === "available") return true;
+    if (health.status === "temporary_error") {
+      const retryAt = Date.parse(health.nextRetryAt || 0);
+      return !Number.isFinite(retryAt) || Date.now() >= retryAt;
+    }
+    if (["needs_browser", "restricted"].includes(health.status)) {
+      const checkedAt = Date.parse(health.checkedAt || 0);
+      return !Number.isFinite(checkedAt) || Date.now() - checkedAt >= DAY_MS;
+    }
+    return false;
   });
+  if (search.filters?.officialOnly)
+    task?.({
+      message:
+        "Filter 'Official employer listings only' is active: job-board results will be skipped unless they link directly to an institution domain.",
+      level: "warning",
+    });
   const publicSources =
     strategy === "ai" ? [] : webAllowed ? reliable : selectedSources;
   const operations = [];
@@ -133,67 +167,147 @@ async function runSearch(
             message: `Searching connected MCP source: ${store.get("connectors", config.connectorId)?.name || config.connectorId}`,
           });
           try {
+            const skipReasons = {
+              officialOnly: 0,
+              roleMismatch: 0,
+              countryMismatch: 0,
+              expired: 0,
+              advancedFilter: 0,
+              budget: 0,
+            };
+            const buildMcpJob = (url, mcpRecord) => {
+              const applyUrl = mcpRecord.applicationUrl || url;
+              return JobSchema.parse({
+                title: mcpRecord.title,
+                institution:
+                  mcpRecord.institution || "Institution not identified",
+                country: mcpRecord.country || "Unknown",
+                url,
+                applicationUrl: applyUrl,
+                ...(mcpRecord.postingKey
+                  ? { postingKey: mcpRecord.postingKey }
+                  : {}),
+                description: mcpRecord.description,
+                focus: mcpRecord.focus || mcpRecord.description.slice(0, 700),
+                ...(mcpRecord.eligibility
+                  ? { eligibility: mcpRecord.eligibility }
+                  : {}),
+                ...(mcpRecord.requiredDocuments
+                  ? { requiredDocuments: mcpRecord.requiredDocuments }
+                  : {}),
+                deadline: mcpRecord.deadline ?? null,
+                ...(mcpRecord.deadlineText
+                  ? { deadlineText: mcpRecord.deadlineText }
+                  : {}),
+                official:
+                  !!mcpRecord.official ||
+                  isOfficialAcademicUrl(applyUrl) ||
+                  isOfficialAcademicUrl(url),
+                verification: {
+                  status: mcpRecord.browserVerified
+                    ? "browser_verified"
+                    : "mcp_reported",
+                  url,
+                  at: now(),
+                },
+              });
+            };
+            const recordSkip = (job) => {
+              if (deadlineInfo(job).kind === "expired") skipReasons.expired++;
+              else if (!roleMatches(job.title, search.roles || []))
+                skipReasons.roleMismatch++;
+              else if (
+                job.country !== "Unknown" &&
+                !search.countries.includes(job.country)
+              )
+                skipReasons.countryMismatch++;
+              else if (!suitable(job, search)) skipReasons.advancedFilter++;
+              else if (search.filters?.officialOnly && !job.official)
+                skipReasons.officialOnly++;
+              else skipReasons.advancedFilter++;
+            };
             const reader = {
               import: async (url, sig, _task, { mcpRecord } = {}) => {
                 let job = null;
-                try {
-                  job = await engine.import(url, sig, task, {
-                    persist: false,
-                    providerResearch: false,
-                  });
-                } catch (error) {
-                  if (sig?.aborted) throw error;
-                  if (
-                    mcpRecord?.description &&
-                    mcpRecord.description.length >= 150 &&
-                    mcpRecord.title
-                  ) {
-                    await require("./discovery.cjs").safeUrl(url);
-                    job = require("./core.cjs").JobSchema.parse({
-                      title: mcpRecord.title,
-                      institution:
-                        mcpRecord.institution || "Institution not identified",
-                      country: mcpRecord.country || "Unknown",
-                      url,
-                      applicationUrl: mcpRecord.applicationUrl || url,
-                      description: mcpRecord.description,
-                      focus: mcpRecord.description.slice(0, 700),
-                      deadline: mcpRecord.deadline ?? null,
-                      official: !!mcpRecord.official,
+                if (
+                  mcpRecord?.browserVerified &&
+                  mcpRecord?.description?.length >= 150 &&
+                  mcpRecord?.title
+                ) {
+                  await require("./discovery.cjs").safeUrl(url);
+                  job = buildMcpJob(url, mcpRecord);
+                } else {
+                  try {
+                    job = await engine.import(url, sig, task, {
+                      persist: false,
+                      providerResearch: false,
                     });
-                    job.verification = {
-                      status: mcpRecord.browserVerified
-                        ? "browser_verified"
-                        : "mcp_reported",
-                      url,
-                      at: require("./core.cjs").now(),
-                    };
-                  } else throw error;
+                  } catch (error) {
+                    if (sig?.aborted) throw error;
+                    if (
+                      mcpRecord?.description &&
+                      mcpRecord.description.length >= 150 &&
+                      mcpRecord.title
+                    ) {
+                      await require("./discovery.cjs").safeUrl(url);
+                      job = buildMcpJob(url, mcpRecord);
+                    } else throw error;
+                  }
                 }
                 if (
                   !suitable(job, search) ||
-                  !advancedMatch(job, search, store.get("profile", "main")?.data)
-                )
+                  !advancedMatch(
+                    job,
+                    search,
+                    store.get("profile", "main")?.data,
+                  )
+                ) {
+                  recordSkip(job);
                   return null;
-                if (new Set(mcpJobIds).size >= mcpCap) return null;
+                }
+                if (new Set(mcpJobIds).size >= mcpCap) {
+                  skipReasons.budget++;
+                  return null;
+                }
                 const saved = discovery.save(
                   job,
-                  "MCP search: " + store.get("connectors", config.connectorId)?.name,
+                  "MCP search: " +
+                    store.get("connectors", config.connectorId)?.name,
                 );
                 mcpJobIds.push(saved.job.id);
                 saved.isNew ? mcpAdded++ : mcpUpdated++;
                 return saved.job;
               },
             };
+            const expandedArgs = expandArguments(config.arguments, search);
+            if (
+              config.connectorId === "mcp-portal-browser" &&
+              !expandedArgs.roles &&
+              (search.roles || []).length
+            ) {
+              expandedArgs.roles = (search.roles || []).join(", ");
+            }
             const response = await connectors.run(
               config.connectorId,
               config.tool,
-              expandArguments(config.arguments, search),
+              expandedArgs,
               reader,
               task,
               signal,
             );
-            mcpResults.push({ connectorId: config.connectorId, ...response });
+            const skipDetails = Object.entries(skipReasons)
+              .filter(([, n]) => n > 0)
+              .map(([k, n]) => `${n} ${k}`)
+              .join(", ");
+            const totalSkipped = Object.values(skipReasons).reduce(
+              (a, b) => a + b,
+              0,
+            );
+            mcpResults.push({
+              connectorId: config.connectorId,
+              ...response,
+              skipReasons,
+            });
             mcpReports.push(
               sourceOutcome(
                 {
@@ -204,8 +318,16 @@ async function runSearch(
                 },
                 {
                   status: response.failed ? "partial" : "available",
-                  candidateCount: response.jobIds?.length,
-                  message: response.message,
+                  candidateCount:
+                    (response.jobIds?.length || 0) + totalSkipped,
+                  savedCount: response.jobIds?.length || 0,
+                  skippedCount: totalSkipped,
+                  skipReasons,
+                  message: `${response.message}${skipDetails ? ` (${skipDetails})` : ""}`,
+                  action:
+                    skipReasons.officialOnly && !response.jobIds?.length
+                      ? "Disable 'Official employer listings only' to import portal listings."
+                      : "",
                 },
               ),
             );

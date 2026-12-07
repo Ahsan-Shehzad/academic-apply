@@ -57,13 +57,7 @@ class PublicPageBrowser {
     await target.route("**/*", async (route) => {
       const request = route.request();
       try {
-        if (
-          request.method() !== "GET" ||
-          ["image", "media", "font", "stylesheet"].includes(
-            request.resourceType(),
-          )
-        )
-          return route.abort();
+        if (request.method() !== "GET") return route.abort();
         await this.validateUrl(request.url());
         if (signal?.aborted) return route.abort();
         await route.continue();

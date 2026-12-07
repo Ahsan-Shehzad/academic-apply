@@ -48,6 +48,16 @@ export function newSearch(data: Snapshot, scheduled = false): RecordData {
     mcpTools: [],
   };
 }
+export function newLinkedInSearch(data: Snapshot, scheduled = false): RecordData {
+  return {
+    ...newSearch(data, scheduled),
+    name: "LinkedIn Safe AI Academic Search",
+    strategy: "linkedin",
+    sources: ["linkedin"],
+    maxResults: 35,
+    mcpTools: [],
+  };
+}
 export default function AdvancedSearch({
   search,
   data,
@@ -87,6 +97,19 @@ export default function AdvancedSearch({
   );
   const roleKey = form.roles.join("|");
   const [preview, setPreview] = useState<RecordData | null>(null);
+  const [linkedInSafety, setLinkedInSafety] = useState<RecordData | null>(null);
+  const refreshLinkedInSafety = () => {
+    window.academic
+      .call("linkedin.status", {})
+      .then((r) => {
+        if (r.ok) setLinkedInSafety(r.result);
+      })
+      .catch(() => {});
+  };
+  useEffect(() => {
+    if (form.strategy !== "linkedin") return;
+    refreshLinkedInSafety();
+  }, [form.strategy]);
   const previewKey = JSON.stringify(form);
   useEffect(() => {
     let active = true;
@@ -135,7 +158,8 @@ export default function AdvancedSearch({
     (id: string) => !data.connectors.some((c) => c.id === id && c.enabled),
   );
   const valid =
-    form.mcpTools.every((t: RecordData) => !mcpErrors[t.connectorId]) &&
+    (form.strategy === "linkedin" ||
+      form.mcpTools.every((t: RecordData) => !mcpErrors[t.connectorId])) &&
     form.name.trim() &&
     form.countries.length &&
     form.roles.length &&
@@ -198,7 +222,19 @@ export default function AdvancedSearch({
             ))}
           </TextField>
         </div>
-        {form.strategy !== "sources" && preview && (
+        {form.strategy === "linkedin" && (
+          <Alert severity="info" sx={{ mt: 2 }}>
+            <b>LinkedIn-Only Account-Safe AI Workflow:</b> Searches strictly
+            LinkedIn Jobs & LinkedIn Hiring Posts inside your signed-in Chrome
+            window with randomized human pacing (up to 4 job search pages + up
+            to 2 post pages per run, split-pane reading, max 2 direct job page
+            fallbacks, 4h scheduled cooldown, and an automatic 24h security lock
+            on any checkpoint/rate-limit signal).
+          </Alert>
+        )}
+        {form.strategy !== "sources" &&
+          form.strategy !== "linkedin" &&
+          preview && (
           <Alert severity="info" sx={{ mt: 2 }}>
             <b>
               {preview.countries.length} countries · {preview.totalQueries}{" "}
@@ -508,6 +544,9 @@ export default function AdvancedSearch({
                 <MenuItem value="hybrid">
                   Web search + reliable connectors
                 </MenuItem>
+                <MenuItem value="linkedin">
+                  LinkedIn only (Account-safe AI workflow)
+                </MenuItem>
                 <MenuItem value="sources">Connectors only</MenuItem>
                 <MenuItem value="ai">Web search only</MenuItem>
               </TextField>
@@ -563,6 +602,69 @@ export default function AdvancedSearch({
               }
               inputProps={{ min: 5, max: 2000 }}
             />
+            {form.strategy === "linkedin" ? (
+              <section className="panel" style={{ padding: 16 }}>
+                <div className="flex-between">
+                  <div>
+                    <h3 style={{ marginTop: 0 }}>
+                      LinkedIn Account Safety Guard
+                    </h3>
+                    <p className="muted" style={{ marginBottom: 8 }}>
+                      Uses AI Strategist ({data.settings.cloudConsent ? "active" : "enable AI processing in Settings to activate"}) to compress criteria into 3 targeted job queries + 2 hiring-post queries, reads cards inside the two-pane view, and batches post/job extraction cleanly.
+                    </p>
+                  </div>
+                </div>
+                {linkedInSafety && (
+                  <Alert
+                    severity={
+                      linkedInSafety.blockedBy === "circuit_breaker"
+                        ? "error"
+                        : linkedInSafety.blockedBy
+                          ? "warning"
+                          : "success"
+                    }
+                    sx={{ mb: 2 }}
+                  >
+                    {linkedInSafety.blockedBy === "circuit_breaker"
+                      ? `24h Safety Lock Active (${linkedInSafety.remainingMinutes} min remaining): ${linkedInSafety.circuitReason}`
+                      : linkedInSafety.blockedBy === "daily_limit"
+                        ? `Daily Safe Limit Reached (${linkedInSafety.recentRunsLast24h}/${linkedInSafety.maxDailyRuns} runs in 24h · next run in ${linkedInSafety.remainingMinutes} min).`
+                        : linkedInSafety.blockedBy === "cooldown"
+                          ? `Safe Cooldown Active (${linkedInSafety.remainingMinutes} min remaining · ${linkedInSafety.recentRunsLast24h}/${linkedInSafety.maxDailyRuns} runs in 24h).`
+                          : `Ready · ${linkedInSafety.recentRunsLast24h || 0}/${linkedInSafety.maxDailyRuns || 6} safe LinkedIn runs used in the last 24h.`}
+                  </Alert>
+                )}
+                <div className="tag-row">
+                  <Button
+                    size="small"
+                    variant="outlined"
+                    onClick={() =>
+                      call("connector.openPortals", { portals: ["linkedin"] })
+                    }
+                  >
+                    Open LinkedIn sign-in in Chrome
+                  </Button>
+                  {linkedInSafety?.blockedBy && (
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      color="warning"
+                      onClick={async () => {
+                        await call(
+                          "linkedin.resetSafety",
+                          {},
+                          "LinkedIn safety lock cleared.",
+                        );
+                        refreshLinkedInSafety();
+                      }}
+                    >
+                      Clear safety lock after verifying in Chrome
+                    </Button>
+                  )}
+                </div>
+              </section>
+            ) : (
+              <>
             <Autocomplete
               multiple
               limitTags={4}
@@ -712,6 +814,58 @@ export default function AdvancedSearch({
                   />
                   {config && (
                     <>
+                      {c.id === "mcp-portal-browser" && (
+                        <div className="chips" style={{ marginBottom: 8 }}>
+                          <Button
+                            size="small"
+                            variant={
+                              config.tool === "search_all_major_portals"
+                                ? "contained"
+                                : "outlined"
+                            }
+                            onClick={() => {
+                              setMcpErrors((errors) => ({
+                                ...errors,
+                                [c.id]: false,
+                              }));
+                              update({ tool: "search_all_major_portals" });
+                            }}
+                          >
+                            All Major Portals
+                          </Button>
+                          <Button
+                            size="small"
+                            variant={
+                              config.tool === "search_linkedin_all"
+                                ? "contained"
+                                : "outlined"
+                            }
+                            onClick={() => {
+                              setMcpErrors((errors) => ({
+                                ...errors,
+                                [c.id]: false,
+                              }));
+                              update({
+                                tool: "search_linkedin_all",
+                                arguments: {
+                                  query:
+                                    config.arguments?.query || "{{keywords}}",
+                                  roles: config.arguments?.roles || "{{roles}}",
+                                  location:
+                                    config.arguments?.location ||
+                                    "{{countries}}",
+                                  maxResults: Math.max(
+                                    Number(config.arguments?.maxResults) || 0,
+                                    35,
+                                  ),
+                                },
+                              });
+                            }}
+                          >
+                            LinkedIn Focus (Jobs + Hiring Posts)
+                          </Button>
+                        </div>
+                      )}
                       <TextField
                         select
                         fullWidth
@@ -764,6 +918,8 @@ export default function AdvancedSearch({
               , and {"{{roles}}"}. Only search criteria are sent. Returned
               vacancies are checked against the same filters before saving.
             </small>
+              </>
+            )}
           </div>
         )}
         {tab === 2 && (

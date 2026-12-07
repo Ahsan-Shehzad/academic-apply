@@ -1,6 +1,12 @@
 "use strict";
 const { z } = require("zod");
-const { JobSchema, ALL_COUNTRIES, parseJson, now } = require("./core.cjs");
+const {
+  JobSchema,
+  ALL_COUNTRIES,
+  isOfficialAcademicUrl,
+  parseJson,
+  now,
+} = require("./core.cjs");
 const properties = {
   title: { type: "string" },
   institution: { type: "string" },
@@ -99,6 +105,7 @@ async function researchVacancies(providers, request, task, signal, tools) {
     .map((j) => ({
       ...j,
       country: ALL_COUNTRIES.includes(j.country) ? j.country : "Unknown",
+      official: isOfficialAcademicUrl(j.url),
       retrieval: {
         method: "provider_web_research",
         requestedUrl: request.url || null,
